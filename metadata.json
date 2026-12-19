@@ -1,0 +1,6 @@
+{
+  "name": "کوردتیڤی — پێلەیەری کەناڵی تەلفزیۆنی Xtream",
+  "description": "بەرنامەیەکی مۆدێرنی پەخشی کەناڵی تەلفزیۆنی، فیلم و زنجیرە بە شێوەی Xtream Codes و M3U بە زمانی کوردی.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
