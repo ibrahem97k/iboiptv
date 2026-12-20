@@ -1,12 +1,13 @@
 import { Loader2, Play, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { SavedAccount, SeriesEpisode, SeriesItem } from '../types';
-import { fetchSeriesEpisodes } from '../utils/api';
+import { fetchDeviceSeriesEpisodes, fetchSeriesEpisodes } from '../utils/api';
 import { ChannelLogo } from './ChannelLogo';
 
 interface SeriesModalProps {
   series: SeriesItem;
-  account: SavedAccount;
+  account: SavedAccount | null;
+  deviceAuth?: { deviceId: string; code?: string } | null;
   sessionToken: string | null;
   onClose: () => void;
   onPlayEpisode: (episode: SeriesEpisode, seasonNumber: string) => void;
@@ -15,6 +16,7 @@ interface SeriesModalProps {
 export function SeriesModal({
   series,
   account,
+  deviceAuth,
   sessionToken,
   onClose,
   onPlayEpisode,
@@ -28,11 +30,21 @@ export function SeriesModal({
     let cancelled = false;
     setLoading(true);
     setError(null);
-    fetchSeriesEpisodes({
-      account,
-      sessionToken: sessionToken || undefined,
-      seriesId: series.seriesId,
-    })
+    const request = account
+      ? fetchSeriesEpisodes({
+          account,
+          sessionToken: sessionToken || undefined,
+          seriesId: series.seriesId,
+        })
+      : deviceAuth
+        ? fetchDeviceSeriesEpisodes({
+            deviceId: deviceAuth.deviceId,
+            code: deviceAuth.code,
+            seriesId: series.seriesId,
+          })
+        : Promise.reject(new Error('پەیوەندی بە سێرڤەر نەکراوە.'));
+
+    request
       .then((data) => {
         if (cancelled) return;
         setSeasons(data);
@@ -50,7 +62,7 @@ export function SeriesModal({
     return () => {
       cancelled = true;
     };
-  }, [series.seriesId, account, sessionToken]);
+  }, [series.seriesId, account, deviceAuth?.deviceId, deviceAuth?.code, sessionToken]);
 
   const seasonKeys = Object.keys(seasons).sort((a, b) => Number(a) - Number(b));
   const episodes = selectedSeason ? seasons[selectedSeason] || [] : [];

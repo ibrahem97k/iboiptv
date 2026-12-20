@@ -1,5 +1,5 @@
 import { AlertCircle, Check, CheckCircle2, Copy, Loader2, MessageCircle, Trash2, Upload, X } from 'lucide-react';
-import { FormEvent, useRef, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
 import { SavedAccount } from '../types';
 import { connectXtream, fetchM3uFromUrl, formatExpDate, isExpired } from '../utils/api';
 import {
@@ -35,6 +35,9 @@ export interface ActivatedDevicePayload {
     type: 'live' | 'vod';
     containerExtension: string;
   }[];
+  hasUpstreamSource?: boolean;
+  upstreamLabel?: string | null;
+  upstreamSessionToken?: string | null;
 }
 
 interface ConnectModalProps {
@@ -76,6 +79,41 @@ export function ConnectModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Automatically unlock and open channels the instant the admin activates this Device ID (no refresh or clicks needed)
+  useEffect(() => {
+    if (!isFullPage || !onDeviceActivated) return;
+    let cancelled = false;
+    let inFlight = false;
+
+    const checkActivation = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      try {
+        const res = await fetch('/api/my-xtream/device/catalog', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceId }),
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as ActivatedDevicePayload;
+        if (!cancelled && data?.subscription) {
+          onDeviceActivated(data);
+        }
+      } catch {
+        // silent check only
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    checkActivation();
+    const timer = window.setInterval(checkActivation, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isFullPage, onDeviceActivated, deviceId]);
 
   const stripInvisible = (s: string) =>
     s.replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '').trim();
@@ -637,8 +675,8 @@ export function ConnectModal({
 
   if (isFullPage) {
     return (
-      <div className="min-h-screen bg-[#0B0D11] grid grid-cols-1 lg:grid-cols-12 items-stretch">
-        <div className="lg:col-span-5 xl:col-span-5 flex flex-col justify-between p-6 sm:p-10 lg:p-12 border-b lg:border-b-0 lg:border-l border-white/[0.08]">
+      <div className="min-h-dvh w-full bg-[#0B0D11] grid grid-cols-1 lg:grid-cols-12 items-stretch">
+        <div className="lg:col-span-5 xl:col-span-5 flex flex-col justify-between p-5 sm:p-10 lg:p-12 border-b lg:border-b-0 lg:border-l border-white/[0.08]">
           <div className="mb-8">
             <span className="text-xl font-bold tracking-tight text-[#F1F3F7]" dir="ltr">IBO iptv</span>
           </div>

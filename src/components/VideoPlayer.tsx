@@ -344,7 +344,7 @@ export function VideoPlayer({
         onMouseMove={scheduleHideControls}
         onMouseLeave={() => isPlaying && setShowControls(false)}
         onTouchStart={scheduleHideControls}
-        className="relative w-full shrink-0 aspect-video min-h-[210px] sm:min-h-[280px] bg-black overflow-hidden sm:border sm:border-white/[0.08] sm:rounded-lg select-none group"
+        className="relative w-full shrink-0 aspect-video min-h-[210px] sm:min-h-[280px] xl:max-h-[calc(100dvh-13.5rem)] bg-black overflow-hidden sm:border sm:border-white/[0.08] sm:rounded-lg select-none group"
       >
         {!item ? (
           <div className="absolute inset-0">

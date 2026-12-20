@@ -63,6 +63,8 @@ export interface VodItem {
   rating?: string;
   containerExtension: string;
   added?: string;
+  source?: 'xtream' | 'm3u' | 'custom';
+  directUrl?: string;
 }
 
 export interface SeriesItem {

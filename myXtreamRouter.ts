@@ -57,9 +57,44 @@ export interface ActivationCode {
   expiresAt: number | null; // unix seconds or null for unlimited
 }
 
+export interface UpstreamSourceMeta {
+  label: string;
+  serverUrl: string;
+  username: string;
+  passwordEnc?: string | null;
+  updatedAt: number;
+}
+
+export interface UpstreamSourceDeps {
+  normalizeServerBaseUrl: (raw: string) => string | null;
+  getCandidateServerUrls: (baseUrl: string) => string[];
+  validatePublicHttpUrl: (rawUrl: string) => Promise<URL>;
+  fetchXtreamJson: (url: string) => Promise<unknown>;
+  buildPlayerApiUrl: (
+    baseUrl: string,
+    username: string,
+    password: string,
+    action?: string,
+    extra?: Record<string, string>
+  ) => string;
+  createUpstreamSession: (baseUrl: string, username: string, password: string) => string;
+  formatFetchError: (err: unknown) => string;
+}
+
+interface ResolvedUpstreamCreds {
+  label: string;
+  serverUrl: string;
+  username: string;
+  password: string;
+  updatedAt: number;
+  fromEnv: boolean;
+  persistent: boolean;
+}
+
 interface StoreData {
   adminUsername: string | null;
   adminPasswordHash: string | null;
+  upstreamSource: UpstreamSourceMeta | null;
   nextCategoryId: number;
   nextChannelId: number;
   nextAccountId: number;
@@ -117,10 +152,44 @@ function safeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function getUpstreamEncryptionKey(): Buffer | null {
+  const secret = (process.env.STREAM_TOKEN_SECRET || '').trim();
+  if (!secret) return null;
+  return crypto.createHash('sha256').update(`ibo-upstream:${secret}`).digest();
+}
+
+function encryptUpstreamPassword(plain: string): string | null {
+  const key = getUpstreamEncryptionKey();
+  if (!key || !plain) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${enc.toString('base64url')}`;
+}
+
+function decryptUpstreamPassword(blob: string | null | undefined): string | null {
+  const key = getUpstreamEncryptionKey();
+  if (!key || !blob) return null;
+  const parts = blob.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const enc = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(enc), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
 function defaultStore(): StoreData {
   return {
     adminUsername: null,
     adminPasswordHash: null,
+    upstreamSource: null,
     nextCategoryId: 2,
     nextChannelId: 1,
     nextAccountId: 1,
@@ -135,6 +204,23 @@ function defaultStore(): StoreData {
 }
 
 let store: StoreData = loadStore();
+let runtimeUpstreamSource: {
+  label: string;
+  serverUrl: string;
+  username: string;
+  password: string;
+  updatedAt: number;
+} | null = null;
+
+const UPSTREAM_CACHE_TTL_MS = 60 * 1000;
+const upstreamCatalogCache = new Map<
+  string,
+  { expiresAt: number; categories: unknown[]; items: unknown[] }
+>();
+
+function clearUpstreamCatalogCache() {
+  upstreamCatalogCache.clear();
+}
 
 function loadStore(): StoreData {
   try {
@@ -143,9 +229,24 @@ function loadStore(): StoreData {
     }
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<StoreData>;
+    const rawUpstream = parsed.upstreamSource;
+    const upstreamSource: UpstreamSourceMeta | null =
+      rawUpstream &&
+      typeof rawUpstream === 'object' &&
+      typeof rawUpstream.serverUrl === 'string' &&
+      typeof rawUpstream.username === 'string'
+        ? {
+            label: typeof rawUpstream.label === 'string' ? rawUpstream.label : '',
+            serverUrl: rawUpstream.serverUrl,
+            username: rawUpstream.username,
+            passwordEnc: typeof rawUpstream.passwordEnc === 'string' ? rawUpstream.passwordEnc : null,
+            updatedAt: Number(rawUpstream.updatedAt) || Date.now(),
+          }
+        : null;
     return {
       adminUsername: typeof parsed.adminUsername === 'string' ? parsed.adminUsername : null,
       adminPasswordHash: typeof parsed.adminPasswordHash === 'string' ? parsed.adminPasswordHash : null,
+      upstreamSource,
       nextCategoryId: Number(parsed.nextCategoryId) || 2,
       nextChannelId: Number(parsed.nextChannelId) || 1,
       nextAccountId: Number(parsed.nextAccountId) || 1,
@@ -158,6 +259,87 @@ function loadStore(): StoreData {
   } catch {
     return defaultStore();
   }
+}
+
+function resolveUpstreamSource(deps?: UpstreamSourceDeps): ResolvedUpstreamCreds | null {
+  const envUrlRaw = (process.env.UPSTREAM_XTREAM_URL || '').trim();
+  const envUser = stripInvisibleChars(process.env.UPSTREAM_XTREAM_USERNAME || '');
+  const envPass = stripInvisibleChars(process.env.UPSTREAM_XTREAM_PASSWORD || '');
+  if (envUrlRaw && envUser && envPass) {
+    const normalized = deps ? deps.normalizeServerBaseUrl(envUrlRaw) : validateStreamUrl(envUrlRaw);
+    if (normalized) {
+      let hostLabel = '';
+      try {
+        hostLabel = new URL(normalized).hostname;
+      } catch {
+        hostLabel = 'Xtream';
+      }
+      return {
+        label: stripInvisibleChars(process.env.UPSTREAM_XTREAM_LABEL || '') || hostLabel,
+        serverUrl: normalized,
+        username: envUser,
+        password: envPass,
+        updatedAt: Date.now(),
+        fromEnv: true,
+        persistent: true,
+      };
+    }
+  }
+
+  if (runtimeUpstreamSource) {
+    return {
+      ...runtimeUpstreamSource,
+      fromEnv: false,
+      persistent: Boolean(store.upstreamSource?.passwordEnc),
+    };
+  }
+
+  if (store.upstreamSource?.passwordEnc) {
+    const decrypted = decryptUpstreamPassword(store.upstreamSource.passwordEnc);
+    if (decrypted) {
+      runtimeUpstreamSource = {
+        label: store.upstreamSource.label,
+        serverUrl: store.upstreamSource.serverUrl,
+        username: store.upstreamSource.username,
+        password: decrypted,
+        updatedAt: store.upstreamSource.updatedAt,
+      };
+      return {
+        ...runtimeUpstreamSource,
+        fromEnv: false,
+        persistent: true,
+      };
+    }
+  }
+
+  return null;
+}
+
+function serializeUpstreamMeta(deps?: UpstreamSourceDeps) {
+  const resolved = resolveUpstreamSource(deps);
+  if (resolved) {
+    return {
+      connected: true,
+      fromEnv: resolved.fromEnv,
+      persistent: resolved.persistent,
+      label: resolved.label,
+      serverUrl: resolved.serverUrl,
+      username: resolved.username,
+      updatedAt: resolved.updatedAt,
+    };
+  }
+  if (store.upstreamSource) {
+    return {
+      connected: false,
+      fromEnv: false,
+      persistent: false,
+      label: store.upstreamSource.label,
+      serverUrl: store.upstreamSource.serverUrl,
+      username: store.upstreamSource.username,
+      updatedAt: store.upstreamSource.updatedAt,
+    };
+  }
+  return null;
 }
 
 function saveStore(): void {
@@ -427,8 +609,9 @@ function requireAdmin(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-function buildDeviceCatalogPayload(codeEntry: ActivationCode) {
+function buildDeviceCatalogPayload(codeEntry: ActivationCode, deps?: UpstreamSourceDeps) {
   const catMap = new Map(store.categories.map((c) => [c.id, c.name]));
+  const upstream = resolveUpstreamSource(deps);
   return {
     subscription: {
       code: codeEntry.code,
@@ -444,10 +627,51 @@ function buildDeviceCatalogPayload(codeEntry: ActivationCode) {
       ...ch,
       categoryName: catMap.get(ch.categoryId) || 'گشتی',
     })),
+    hasUpstreamSource: Boolean(upstream && deps),
+    upstreamLabel: upstream ? upstream.label : null,
+    upstreamSessionToken:
+      upstream && deps
+        ? deps.createUpstreamSession(upstream.serverUrl, upstream.username, upstream.password)
+        : null,
   };
 }
 
-export function createMyXtreamRouter(): {
+function resolveAuthorizedDevice(body: { code?: string; deviceId?: string }): {
+  entry?: ActivationCode;
+  status?: number;
+  error?: string;
+} {
+  const deviceId = normalizeDeviceId(String(body.deviceId || ''));
+  const code = normalizeActivationCode(String(body.code || ''));
+
+  if (!deviceId) {
+    return { status: 400, error: 'ناسنامەی ئامێر پێویستە.' };
+  }
+
+  let entry: ActivationCode | undefined;
+  if (code) {
+    entry = store.activationCodes.find(
+      (c) => c.code.toUpperCase() === code && c.boundDeviceId === deviceId
+    );
+  } else {
+    entry = store.activationCodes.find(
+      (c) => c.boundDeviceId === deviceId && c.status === 'active' && !isCodeExpired(c)
+    );
+  }
+
+  if (!entry) {
+    return { status: 401, error: 'ئەم ئامێرە چالاک نەکراوە.' };
+  }
+  if (entry.status === 'disabled') {
+    return { status: 403, error: 'اشتراکەکەت ڕاگیراوە.' };
+  }
+  if (isCodeExpired(entry)) {
+    return { status: 403, error: 'ماوەی اشتراکەکەت تەواو بووە.' };
+  }
+  return { entry };
+}
+
+export function createMyXtreamRouter(deps?: UpstreamSourceDeps): {
   panelRouter: Router;
   xtreamServerRouter: Router;
 } {
@@ -576,45 +800,135 @@ export function createMyXtreamRouter(): {
       return;
     }
 
-    res.json(buildDeviceCatalogPayload(entry));
+    res.json(buildDeviceCatalogPayload(entry, deps));
   });
 
   panelRouter.post('/device/catalog', (req: Request, res: Response) => {
-    const body = req.body as { code?: string; deviceId?: string };
-    const deviceId = normalizeDeviceId(String(body.deviceId || ''));
-    const code = normalizeActivationCode(String(body.code || ''));
-
-    if (!deviceId) {
-      res.status(400).json({ error: 'ناسنامەی ئامێر پێویستە.' });
+    const resolved = resolveAuthorizedDevice(req.body as { code?: string; deviceId?: string });
+    if (!resolved.entry) {
+      res.status(resolved.status || 401).json({ error: resolved.error || 'ئەم ئامێرە چالاک نەکراوە.' });
       return;
     }
+    res.json(buildDeviceCatalogPayload(resolved.entry, deps));
+  });
 
-    let entry: ActivationCode | undefined;
-    if (code) {
-      entry = store.activationCodes.find(
-        (c) => c.code.toUpperCase() === code && c.boundDeviceId === deviceId
+  panelRouter.post('/device/xtream-catalog', async (req: Request, res: Response) => {
+    const body = req.body as { code?: string; deviceId?: string; type?: string };
+    const resolved = resolveAuthorizedDevice(body);
+    if (!resolved.entry) {
+      res.status(resolved.status || 401).json({ error: resolved.error || 'ئەم ئامێرە چالاک نەکراوە.' });
+      return;
+    }
+    const upstream = resolveUpstreamSource(deps);
+    if (!upstream || !deps) {
+      res.json({ sessionToken: null, type: 'live', categories: [], items: [] });
+      return;
+    }
+    const type = body.type === 'vod' || body.type === 'series' ? body.type : 'live';
+    const catAction =
+      type === 'live'
+        ? 'get_live_categories'
+        : type === 'vod'
+          ? 'get_vod_categories'
+          : 'get_series_categories';
+    const streamAction =
+      type === 'live'
+        ? 'get_live_streams'
+        : type === 'vod'
+          ? 'get_vod_streams'
+          : 'get_series';
+    try {
+      const cacheKey = `${upstream.serverUrl}|${upstream.username}|${type}`;
+      const cached = upstreamCatalogCache.get(cacheKey);
+      let categories: unknown[];
+      let items: unknown[];
+      if (cached && cached.expiresAt > Date.now()) {
+        categories = cached.categories;
+        items = cached.items;
+      } else {
+        const [categoriesRaw, itemsRaw] = await Promise.all([
+          deps.fetchXtreamJson(deps.buildPlayerApiUrl(upstream.serverUrl, upstream.username, upstream.password, catAction)),
+          deps.fetchXtreamJson(deps.buildPlayerApiUrl(upstream.serverUrl, upstream.username, upstream.password, streamAction)),
+        ]);
+        categories = Array.isArray(categoriesRaw) ? categoriesRaw : [];
+        items = Array.isArray(itemsRaw) ? itemsRaw : [];
+        if (categories.length > 0 || items.length > 0) {
+          upstreamCatalogCache.set(cacheKey, {
+            expiresAt: Date.now() + UPSTREAM_CACHE_TTL_MS,
+            categories,
+            items,
+          });
+        }
+      }
+      const sessionToken = deps.createUpstreamSession(upstream.serverUrl, upstream.username, upstream.password);
+      res.json({
+        sessionToken,
+        type,
+        categories,
+        items,
+      });
+    } catch (err) {
+      res.status(502).json({ error: deps.formatFetchError(err) });
+    }
+  });
+
+  panelRouter.post('/device/epg', async (req: Request, res: Response) => {
+    const body = req.body as { code?: string; deviceId?: string; streamId?: string | number };
+    const resolved = resolveAuthorizedDevice(body);
+    if (!resolved.entry) {
+      res.status(resolved.status || 401).json({ error: resolved.error || 'ئەم ئامێرە چالاک نەکراوە.' });
+      return;
+    }
+    const upstream = resolveUpstreamSource(deps);
+    const streamId = String(body.streamId || '').trim();
+    if (!upstream || !deps || !/^\d+$/.test(streamId)) {
+      res.json({ listings: [] });
+      return;
+    }
+    try {
+      const data = await deps.fetchXtreamJson(
+        deps.buildPlayerApiUrl(upstream.serverUrl, upstream.username, upstream.password, 'get_short_epg', {
+          stream_id: streamId,
+          limit: '6',
+        })
       );
-    } else {
-      // Allow direct device activation lookup if admin manually activated this Device ID
-      entry = store.activationCodes.find(
-        (c) => c.boundDeviceId === deviceId && c.status === 'active' && !isCodeExpired(c)
+      const listings =
+        data && typeof data === 'object' && Array.isArray((data as { epg_listings?: unknown[] }).epg_listings)
+          ? (data as { epg_listings: unknown[] }).epg_listings
+          : [];
+      res.json({ listings });
+    } catch {
+      res.json({ listings: [] });
+    }
+  });
+
+  panelRouter.post('/device/series-info', async (req: Request, res: Response) => {
+    const body = req.body as { code?: string; deviceId?: string; seriesId?: string | number };
+    const resolved = resolveAuthorizedDevice(body);
+    if (!resolved.entry) {
+      res.status(resolved.status || 401).json({ error: resolved.error || 'ئەم ئامێرە چالاک نەکراوە.' });
+      return;
+    }
+    const upstream = resolveUpstreamSource(deps);
+    if (!upstream || !deps) {
+      res.status(404).json({ error: 'سەرچاوەی زنجیرەکان نەبەستراوەتەوە.' });
+      return;
+    }
+    const seriesId = String(body.seriesId || '').trim();
+    if (!/^\d+$/.test(seriesId)) {
+      res.status(400).json({ error: 'ناسنامەی زنجیرە هەڵەیە.' });
+      return;
+    }
+    try {
+      const data = await deps.fetchXtreamJson(
+        deps.buildPlayerApiUrl(upstream.serverUrl, upstream.username, upstream.password, 'get_series_info', {
+          series_id: seriesId,
+        })
       );
+      res.json({ data });
+    } catch (err) {
+      res.status(502).json({ error: deps.formatFetchError(err) });
     }
-
-    if (!entry) {
-      res.status(401).json({ error: 'ئەم ئامێرە چالاک نەکراوە.' });
-      return;
-    }
-    if (entry.status === 'disabled') {
-      res.status(403).json({ error: 'اشتراکەکەت ڕاگیراوە.' });
-      return;
-    }
-    if (isCodeExpired(entry)) {
-      res.status(403).json({ error: 'ماوەی اشتراکەکەت تەواو بووە.' });
-      return;
-    }
-
-    res.json(buildDeviceCatalogPayload(entry));
   });
 
   // ---------------- Protected Panel Management ----------------
@@ -625,7 +939,88 @@ export function createMyXtreamRouter(): {
       channels: store.channels,
       accounts: store.accounts.map(serializeAccount),
       activationCodes: store.activationCodes,
+      upstreamSource: serializeUpstreamMeta(deps),
     });
+  });
+
+  // Link/unlink owner's Xtream source so activated devices get all channels without entering Xtream
+  panelRouter.put('/upstream-source', requireAdmin, async (req: Request, res: Response) => {
+    if (!deps) {
+      res.status(500).json({ error: 'پشتگیری بەستنەوەی Xtream کارا نییە.' });
+      return;
+    }
+    const body = req.body as {
+      serverUrl?: string;
+      username?: string;
+      password?: string;
+      label?: string;
+    };
+    const baseUrl = deps.normalizeServerBaseUrl(String(body.serverUrl || ''));
+    const username = stripInvisibleChars(String(body.username || ''));
+    const password = stripInvisibleChars(String(body.password || ''));
+    if (!baseUrl || !username || !password) {
+      res.status(400).json({ error: 'تکایە ناونیشانی سێرڤەر، ناوی بەکارهێنەر و وشەی نهێنی بە دروستی بنووسە.' });
+      return;
+    }
+
+    try {
+      const candidates = deps.getCandidateServerUrls(baseUrl);
+      let workingBaseUrl = baseUrl;
+      let data: { user_info?: Record<string, unknown> } | null = null;
+      let lastError: unknown = null;
+
+      for (const candidate of candidates) {
+        try {
+          await deps.validatePublicHttpUrl(candidate);
+          const apiUrl = deps.buildPlayerApiUrl(candidate, username, password);
+          const result = (await deps.fetchXtreamJson(apiUrl)) as { user_info?: Record<string, unknown> };
+          workingBaseUrl = candidate;
+          data = result;
+          break;
+        } catch (err) {
+          lastError = err;
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.includes('ڕێگەپێدراو نییە')) {
+            throw err;
+          }
+        }
+      }
+
+      if (!data) {
+        throw lastError || new Error('نەتوانرا پەیوەندی بە سێرڤەری Xtream بکرێت.');
+      }
+      if (!data.user_info || Number(data.user_info.auth) === 0) {
+        res.status(401).json({ error: 'ناوی بەکارهێنەر یان وشەی نهێنی Xtream هەڵەیە.' });
+        return;
+      }
+
+      let defaultLabel = 'Xtream';
+      try {
+        defaultLabel = new URL(workingBaseUrl).hostname;
+      } catch {
+        defaultLabel = 'Xtream';
+      }
+      const label = stripInvisibleChars(String(body.label || '')) || defaultLabel;
+      const updatedAt = Date.now();
+      const passwordEnc = encryptUpstreamPassword(password);
+
+      runtimeUpstreamSource = { label, serverUrl: workingBaseUrl, username, password, updatedAt };
+      store.upstreamSource = { label, serverUrl: workingBaseUrl, username, passwordEnc, updatedAt };
+      clearUpstreamCatalogCache();
+      saveStore();
+
+      res.json({ upstreamSource: serializeUpstreamMeta(deps) });
+    } catch (err) {
+      res.status(400).json({ error: deps.formatFetchError(err) });
+    }
+  });
+
+  panelRouter.delete('/upstream-source', requireAdmin, (_req: Request, res: Response) => {
+    runtimeUpstreamSource = null;
+    store.upstreamSource = null;
+    clearUpstreamCatalogCache();
+    saveStore();
+    res.json({ ok: true, upstreamSource: serializeUpstreamMeta(deps) });
   });
 
   // Activation Codes CRUD

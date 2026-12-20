@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { SavedAccount } from '../types';
 import {
   buildWhatsAppShareUrl,
   SUBSCRIPTION_PLAN_LABELS,
@@ -79,7 +80,18 @@ interface GeneratedCredentials {
   m3uUrl: string;
 }
 
+interface UpstreamSourceInfo {
+  connected: boolean;
+  fromEnv: boolean;
+  persistent: boolean;
+  label: string;
+  serverUrl: string;
+  username: string;
+  updatedAt: number;
+}
+
 interface MyXtreamPanelProps {
+  activeAccount?: SavedAccount | null;
   onPlayPersonalChannel: (channel: {
     name: string;
     url: string;
@@ -119,6 +131,7 @@ function unixToDateInput(unixSec: number | null): string {
 }
 
 export function MyXtreamPanel({
+  activeAccount,
   onPlayPersonalChannel,
   onPlayAllPersonalChannels,
 }: MyXtreamPanelProps) {
@@ -137,6 +150,14 @@ export function MyXtreamPanel({
   const [channels, setChannels] = useState<MyChannel[]>([]);
   const [accounts, setAccounts] = useState<MyAccount[]>([]);
   const [activationCodes, setActivationCodes] = useState<ActivationCode[]>([]);
+  const [upstreamSource, setUpstreamSource] = useState<UpstreamSourceInfo | null>(null);
+  const [syncingUpstream, setSyncingUpstream] = useState<boolean>(false);
+  const [upLabel, setUpLabel] = useState('');
+  const [upServerUrl, setUpServerUrl] = useState('');
+  const [upUsername, setUpUsername] = useState('');
+  const [upPassword, setUpPassword] = useState('');
+  const [showInlineUpstreamForm, setShowInlineUpstreamForm] = useState(false);
+  const autoLinkAttemptedRef = useRef<string | null>(null);
   const [loadingData, setLoadingData] = useState<boolean>(false);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [panelNotice, setPanelNotice] = useState<string | null>(null);
@@ -255,6 +276,7 @@ export function MyXtreamPanel({
           channels: MyChannel[];
           accounts: MyAccount[];
           activationCodes: ActivationCode[];
+          upstreamSource?: UpstreamSourceInfo | null;
           error?: string;
         };
         if (!res.ok) throw new Error(data.error || 'هەڵە لە بارکردنی داتاکان.');
@@ -263,9 +285,50 @@ export function MyXtreamPanel({
         setChannels(data.channels || []);
         setAccounts(data.accounts || []);
         setActivationCodes(data.activationCodes || []);
+        setUpstreamSource(data.upstreamSource || null);
         if (data.categories?.length) {
           setChCatId((prev) => prev || data.categories[0].id);
           setBulkMoveTargetCat((prev) => prev || data.categories[0].id);
+        }
+
+        // Auto-link the admin's active Xtream account once on panel load so no extra click is needed
+        if (
+          !data.upstreamSource?.connected &&
+          activeAccount?.type === 'xtream' &&
+          activeAccount.serverUrl &&
+          activeAccount.username &&
+          activeAccount.password
+        ) {
+          const key = `${activeAccount.serverUrl}|${activeAccount.username}`;
+          if (autoLinkAttemptedRef.current !== key) {
+            autoLinkAttemptedRef.current = key;
+            setSyncingUpstream(true);
+            fetch('/api/my-xtream/upstream-source', {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                label: activeAccount.label,
+                serverUrl: activeAccount.serverUrl,
+                username: activeAccount.username,
+                password: activeAccount.password,
+              }),
+            })
+              .then(async (linkRes) => {
+                if (!linkRes.ok) return;
+                const linkData = (await linkRes.json()) as { upstreamSource?: UpstreamSourceInfo | null };
+                if (linkData.upstreamSource) {
+                  setUpstreamSource(linkData.upstreamSource);
+                  showTempNotice('کەناڵەکانی هەژمارەکەت بە شێوەی خۆکار بەستراونەتەوە بۆ هەموو ئامێرەکان.');
+                }
+              })
+              .catch(() => {
+                // silent auto-link retry stays available via the button
+              })
+              .finally(() => setSyncingUpstream(false));
+          }
         }
       } catch (err) {
         setPanelError(err instanceof Error ? err.message : 'هەڵە لە بارکردنی پانێڵ.');
@@ -273,7 +336,7 @@ export function MyXtreamPanel({
         setLoadingData(false);
       }
     },
-    []
+    [activeAccount]
   );
 
   useEffect(() => {
@@ -352,6 +415,101 @@ export function MyXtreamPanel({
     return `کۆدی چالاککردنی IBO iptv\nکۆد: ${c.code}\nماوە: ${formatCodePlanLabel(c)}\nبەستەری بەرنامە: ${link}`;
   };
 
+  const linkUpstreamFromAccount = useCallback(
+    async (acc: SavedAccount, quiet = false): Promise<boolean> => {
+      if (acc.type !== 'xtream' || !acc.serverUrl || !acc.username || !acc.password) {
+        return false;
+      }
+      setSyncingUpstream(true);
+      if (!quiet) setPanelError(null);
+      try {
+        const res = await fetch('/api/my-xtream/upstream-source', {
+          method: 'PUT',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            label: acc.label,
+            serverUrl: acc.serverUrl,
+            username: acc.username,
+            password: acc.password,
+          }),
+        });
+        const data = (await res.json()) as { upstreamSource?: UpstreamSourceInfo | null; error?: string };
+        if (!res.ok) {
+          if (!quiet) setPanelError(data.error || 'نەتوانرا هەژماری Xtream ببەسترێتەوە.');
+          return false;
+        }
+        setUpstreamSource(data.upstreamSource || null);
+        if (!quiet) {
+          showTempNotice('هەژماری Xtream بەسترایەوە — هەموو کەناڵ و فیلمەکان لای ئامێرە چالاککراوەکان دەردەکەون.');
+        }
+        return true;
+      } catch {
+        if (!quiet) setPanelError('هەڵە لە بەستنەوەی سێرڤەر.');
+        return false;
+      } finally {
+        setSyncingUpstream(false);
+      }
+    },
+    [authHeaders]
+  );
+
+  const handleInlineUpstreamSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setPanelError(null);
+    const serverUrlClean = upServerUrl.trim();
+    const userClean = upUsername.trim();
+    const passClean = upPassword.trim();
+    if (!serverUrlClean || !userClean || !passClean) {
+      setPanelError('تکایە ناونیشانی سێرڤەر، ناوی بەکارهێنەر و وشەی نهێنی Xtream بنووسە.');
+      return;
+    }
+    setSyncingUpstream(true);
+    try {
+      const res = await fetch('/api/my-xtream/upstream-source', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          label: upLabel.trim(),
+          serverUrl: serverUrlClean,
+          username: userClean,
+          password: passClean,
+        }),
+      });
+      const data = (await res.json()) as { upstreamSource?: UpstreamSourceInfo | null; error?: string };
+      if (!res.ok) throw new Error(data.error || 'نەتوانرا هەژماری Xtream ببەسترێتەوە.');
+      setUpstreamSource(data.upstreamSource || null);
+      setUpLabel('');
+      setUpServerUrl('');
+      setUpUsername('');
+      setUpPassword('');
+      setShowInlineUpstreamForm(false);
+      showTempNotice('هەژماری Xtream بەسترایەوە — ئێستا هەموو کەناڵ و فیلم و زنجیرەکان لای ئامێرە چالاککراوەکان دەردەکەون.');
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'هەڵە لە بەستنەوەی هەژماری Xtream.');
+    } finally {
+      setSyncingUpstream(false);
+    }
+  };
+
+  const handleUnlinkUpstream = async () => {
+    setSyncingUpstream(true);
+    setPanelError(null);
+    try {
+      const res = await fetch('/api/my-xtream/upstream-source', {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = (await res.json()) as { upstreamSource?: UpstreamSourceInfo | null; error?: string };
+      if (!res.ok) throw new Error(data.error || 'نەتوانرا پچڕاندنەکە ئەنجام بدرێت.');
+      setUpstreamSource(data.upstreamSource || null);
+      showTempNotice('بەستنەوەی هەژماری Xtream پچڕێنرا.');
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'هەڵە لە پچڕاندن.');
+    } finally {
+      setSyncingUpstream(false);
+    }
+  };
+
   // ---------------- Activation Codes handlers ----------------
   const handleCreateActivationCode = async (e: FormEvent) => {
     e.preventDefault();
@@ -379,6 +537,11 @@ export function MyXtreamPanel({
 
     setSavingCode(true);
     try {
+      let autoLinked = false;
+      if (!upstreamSource?.connected && activeAccount?.type === 'xtream') {
+        autoLinked = await linkUpstreamFromAccount(activeAccount, true);
+      }
+
       const res = await fetch('/api/my-xtream/activation-codes', {
         method: 'POST',
         headers: authHeaders(),
@@ -403,9 +566,11 @@ export function MyXtreamPanel({
       setCodeDeviceId('');
       setCodeCount('1');
       showTempNotice(
-        data.created?.length === 1
-          ? 'کۆدی چالاککردن بە سەرکەوتوویی دروست کرا.'
-          : `${data.created?.length || 0} کۆدی چالاککردن دروست کران.`
+        autoLinked
+          ? 'کۆدەکە دروست کرا و هەموو کەناڵەکانی هەژمارەکەت بۆ ئەم ئامێرە ئامادە کران.'
+          : data.created?.length === 1
+            ? 'کۆدی چالاککردن بە سەرکەوتوویی دروست کرا.'
+            : `${data.created?.length || 0} کۆدی چالاککردن دروست کران.`
       );
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : 'هەڵە لە دروستکردنی کۆد.');
@@ -948,7 +1113,7 @@ export function MyXtreamPanel({
 
   return (
     <div className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">
-      <div className="max-w-6xl mx-auto space-y-6">
+      <div className="max-w-6xl min-[1600px]:max-w-[1600px] mx-auto space-y-6">
         {/* Header row */}
         <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-white/[0.08]">
           <div>
@@ -1062,6 +1227,159 @@ export function MyXtreamPanel({
         ) : tab === 'codes' ? (
           /* ---------------- Device Activation Codes Tab ---------------- */
           <div className="space-y-6">
+            {upstreamSource?.connected ? (
+              <div className="bg-[#161E18] border border-[#22C55E]/35 rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <Check className="w-5 h-5 text-[#86EFAC] shrink-0 mt-0.5" />
+                  <div className="space-y-0.5 min-w-0">
+                    <p className="text-sm font-semibold text-[#86EFAC]">
+                      کەناڵەکانت بەستراونەتەوە: {upstreamSource.label}
+                    </p>
+                    <p className="text-xs text-[#D1FAE5]/80 leading-relaxed">
+                      هەر ئامێرێک چالاک بکەیت یەکسەر هەموو کەناڵ، فیلم و زنجیرەکانی ئەم هەژمارەی لای دەردەکەوێت بێ ئەوەی Xtream لێ بدات.
+                      {!upstreamSource.persistent && (
+                        <span className="block text-[#FDE68A] mt-1">
+                          تێبینی: بۆ ئەوەی دوای نوێکردنەوەی ماڵپەڕەکەش هەر بەسترابێتەوە، دەتوانیت زانیارییەکانی UPSTREAM_XTREAM لە Settings زیاد بکەیت.
+                        </span>
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {activeAccount?.type === 'xtream' &&
+                    (activeAccount.serverUrl !== upstreamSource.serverUrl ||
+                      activeAccount.username !== upstreamSource.username) && (
+                      <button
+                        type="button"
+                        disabled={syncingUpstream}
+                        onClick={() => linkUpstreamFromAccount(activeAccount)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#E59A24] hover:bg-[#F0A833] text-[#0B0D11] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                      >
+                        {syncingUpstream && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>گۆڕین بۆ {activeAccount.label}</span>
+                      </button>
+                    )}
+                  {!upstreamSource.fromEnv && (
+                    <button
+                      type="button"
+                      disabled={syncingUpstream}
+                      onClick={handleUnlinkUpstream}
+                      className="px-3.5 py-2 text-xs font-medium rounded-md border border-white/[0.15] text-[#D1D7E2] hover:bg-white/[0.06] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                    >
+                      پچڕاندن
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : activeAccount?.type === 'xtream' ? (
+              <div className="bg-[#E59A24]/10 border border-[#E59A24]/35 rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle className="w-5 h-5 text-[#E59A24] shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-semibold text-[#FDE68A]">
+                      کەناڵەکانی ({activeAccount.label}) هێشتا نەبەستراونەتەوە بە ئامێرەکانەوە
+                    </p>
+                    <p className="text-xs text-[#F1F3F7]/80 leading-relaxed">
+                      بە کلیکێک هەموو کەناڵ و فیلم و زنجیرەکانت لای هەر ئامێرێک دەردەکەوێت کە چالاکی دەکەیت بێ ئەوەی Xtream لێ بدات (وشەی نهێنیت لەسەر سێرڤەر پارێزراو دەمێنێتەوە).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={syncingUpstream}
+                  onClick={() => linkUpstreamFromAccount(activeAccount)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[#E59A24] hover:bg-[#F0A833] text-[#0B0D11] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {syncingUpstream && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>بەستنەوەی کەناڵەکانم بۆ ئامێرەکان</span>
+                </button>
+              </div>
+            ) : (
+              <div className="bg-[#E59A24]/10 border border-[#E59A24]/35 rounded-xl p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <AlertCircle className="w-5 h-5 text-[#E59A24] shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-semibold text-[#FDE68A]">
+                        هەژماری Xtream ـەکەت لێرە ببەستەرەوە بۆ هەموو ئامێرەکان
+                      </p>
+                      <p className="text-xs text-[#F1F3F7]/80 leading-relaxed">
+                        دوای بەستنەوەی یەکجار، هەر کەسێک کۆدەکەت چالاک بکات گشت کەناڵ و فیلم و زنجیرەکانی لای دەردەکەوێت بێ ئەوەی هیچ Xtream ـێک داخل بکات.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowInlineUpstreamForm((v) => !v)}
+                      className="px-4 py-2 text-xs font-semibold rounded-md bg-[#E59A24] hover:bg-[#F0A833] text-[#0B0D11] whitespace-nowrap cursor-pointer"
+                    >
+                      {showInlineUpstreamForm ? 'داخستن' : 'بەستنەوەی Xtream'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTab('channels')}
+                      className="px-3.5 py-2 text-xs font-medium rounded-md border border-white/[0.15] text-[#D1D7E2] hover:bg-white/[0.06] whitespace-nowrap cursor-pointer"
+                    >
+                      کەناڵەکانی پانێڵ ({channels.length})
+                    </button>
+                  </div>
+                </div>
+
+                {showInlineUpstreamForm && (
+                  <form
+                    onSubmit={handleInlineUpstreamSubmit}
+                    className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-3 border-t border-[#E59A24]/25"
+                  >
+                    <input
+                      type="text"
+                      value={upLabel}
+                      onChange={(e) => setUpLabel(e.target.value)}
+                      placeholder="ناو (ئارەزوومەندانە)"
+                      className="px-3 py-2 text-xs bg-[#0E1116] border border-white/[0.12] rounded-md text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={upServerUrl}
+                      onChange={(e) => setUpServerUrl(e.target.value)}
+                      placeholder="http://server.com:80"
+                      required
+                      className="px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded-md text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                    />
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={upUsername}
+                      onChange={(e) => setUpUsername(e.target.value)}
+                      placeholder="Username"
+                      required
+                      autoComplete="off"
+                      className="px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded-md text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                    />
+                    <input
+                      type="password"
+                      dir="ltr"
+                      value={upPassword}
+                      onChange={(e) => setUpPassword(e.target.value)}
+                      placeholder="Password"
+                      required
+                      autoComplete="off"
+                      className="px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded-md text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={syncingUpstream}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[#22C55E] hover:bg-[#16A34A] text-[#06210E] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                    >
+                      {syncingUpstream && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>پاشەکەوتکردن و بەستنەوە</span>
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
             {freshCodes.length > 0 && (
               <div className="bg-[#161E18] border border-[#22C55E]/35 rounded-xl p-5 space-y-3">
                 <div className="flex items-start justify-between gap-3">

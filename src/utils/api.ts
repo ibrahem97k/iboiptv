@@ -39,6 +39,83 @@ export async function connectXtream(params: {
   return postJson<ConnectResponse>('/api/xtream/connect', params);
 }
 
+function mapCatalogPayload(
+  type: 'live' | 'vod' | 'series',
+  payload: {
+    sessionToken: string | null;
+    categories: Record<string, unknown>[];
+    items: Record<string, unknown>[];
+  }
+): {
+  sessionToken: string;
+  categories: CategoryItem[];
+  liveChannels?: LiveChannel[];
+  vodItems?: VodItem[];
+  seriesItems?: SeriesItem[];
+} {
+  const categories: CategoryItem[] = (payload.categories || []).map((c, idx) => ({
+    category_id: String(c.category_id ?? idx),
+    category_name: String(c.category_name ?? 'بێ پۆل').trim() || 'بێ پۆل',
+  }));
+
+  const catNameById = new Map(categories.map((c) => [c.category_id, c.category_name]));
+  const sessionToken = payload.sessionToken || '';
+
+  if (type === 'live') {
+    const liveChannels: LiveChannel[] = (payload.items || []).map((item, idx) => {
+      const streamId = String(item.stream_id ?? idx);
+      const categoryId = String(item.category_id ?? '');
+      return {
+        id: `live:${streamId}`,
+        num: Number(item.num) || idx + 1,
+        streamId,
+        name: String(item.name ?? `کەناڵی ${idx + 1}`).trim(),
+        icon: sanitizeImageUrl(String(item.stream_icon ?? '')),
+        categoryId,
+        categoryName: catNameById.get(categoryId) || 'گشتی',
+        source: 'xtream',
+        epgChannelId: item.epg_channel_id ? String(item.epg_channel_id) : undefined,
+      };
+    });
+    return { sessionToken, categories, liveChannels };
+  }
+
+  if (type === 'vod') {
+    const vodItems: VodItem[] = (payload.items || []).map((item, idx) => {
+      const streamId = String(item.stream_id ?? idx);
+      return {
+        id: `vod:${streamId}`,
+        num: Number(item.num) || idx + 1,
+        streamId,
+        name: String(item.name ?? `فیلمی ${idx + 1}`).trim(),
+        icon: sanitizeImageUrl(String(item.stream_icon ?? '')),
+        categoryId: String(item.category_id ?? ''),
+        rating: item.rating ? String(item.rating) : undefined,
+        containerExtension: String(item.container_extension || 'mp4').replace(/[^a-zA-Z0-9]/g, '') || 'mp4',
+        added: item.added ? String(item.added) : undefined,
+      };
+    });
+    return { sessionToken, categories, vodItems };
+  }
+
+  const seriesItems: SeriesItem[] = (payload.items || []).map((item, idx) => {
+    const seriesId = String(item.series_id ?? idx);
+    return {
+      id: `series:${seriesId}`,
+      seriesId,
+      name: String(item.name ?? `زنجیرەی ${idx + 1}`).trim(),
+      cover: sanitizeImageUrl(String(item.cover ?? '')),
+      categoryId: String(item.category_id ?? ''),
+      rating: item.rating ? String(item.rating) : undefined,
+      plot: item.plot ? String(item.plot) : undefined,
+      releaseDate: item.releaseDate ? String(item.releaseDate) : undefined,
+      genre: item.genre ? String(item.genre) : undefined,
+      cast: item.cast ? String(item.cast) : undefined,
+    };
+  });
+  return { sessionToken, categories, seriesItems };
+}
+
 export async function fetchXtreamCatalog(params: {
   account: SavedAccount;
   sessionToken?: string;
@@ -62,66 +139,31 @@ export async function fetchXtreamCatalog(params: {
     type: params.type,
   });
 
-  const categories: CategoryItem[] = (payload.categories || []).map((c, idx) => ({
-    category_id: String(c.category_id ?? idx),
-    category_name: String(c.category_name ?? 'بێ پۆل').trim() || 'بێ پۆل',
-  }));
+  return mapCatalogPayload(params.type, payload);
+}
 
-  const catNameById = new Map(categories.map((c) => [c.category_id, c.category_name]));
-
-  if (params.type === 'live') {
-    const liveChannels: LiveChannel[] = (payload.items || []).map((item, idx) => {
-      const streamId = String(item.stream_id ?? idx);
-      const categoryId = String(item.category_id ?? '');
-      return {
-        id: `live:${streamId}`,
-        num: Number(item.num) || idx + 1,
-        streamId,
-        name: String(item.name ?? `کەناڵی ${idx + 1}`).trim(),
-        icon: sanitizeImageUrl(String(item.stream_icon ?? '')),
-        categoryId,
-        categoryName: catNameById.get(categoryId) || 'گشتی',
-        source: 'xtream',
-        epgChannelId: item.epg_channel_id ? String(item.epg_channel_id) : undefined,
-      };
-    });
-    return { sessionToken: payload.sessionToken, categories, liveChannels };
-  }
-
-  if (params.type === 'vod') {
-    const vodItems: VodItem[] = (payload.items || []).map((item, idx) => {
-      const streamId = String(item.stream_id ?? idx);
-      return {
-        id: `vod:${streamId}`,
-        num: Number(item.num) || idx + 1,
-        streamId,
-        name: String(item.name ?? `فیلمی ${idx + 1}`).trim(),
-        icon: sanitizeImageUrl(String(item.stream_icon ?? '')),
-        categoryId: String(item.category_id ?? ''),
-        rating: item.rating ? String(item.rating) : undefined,
-        containerExtension: String(item.container_extension || 'mp4').replace(/[^a-zA-Z0-9]/g, '') || 'mp4',
-        added: item.added ? String(item.added) : undefined,
-      };
-    });
-    return { sessionToken: payload.sessionToken, categories, vodItems };
-  }
-
-  const seriesItems: SeriesItem[] = (payload.items || []).map((item, idx) => {
-    const seriesId = String(item.series_id ?? idx);
-    return {
-      id: `series:${seriesId}`,
-      seriesId,
-      name: String(item.name ?? `زنجیرەی ${idx + 1}`).trim(),
-      cover: sanitizeImageUrl(String(item.cover ?? '')),
-      categoryId: String(item.category_id ?? ''),
-      rating: item.rating ? String(item.rating) : undefined,
-      plot: item.plot ? String(item.plot) : undefined,
-      releaseDate: item.releaseDate ? String(item.releaseDate) : undefined,
-      genre: item.genre ? String(item.genre) : undefined,
-      cast: item.cast ? String(item.cast) : undefined,
-    };
+export async function fetchDeviceXtreamCatalog(params: {
+  deviceId: string;
+  code?: string;
+  type: 'live' | 'vod' | 'series';
+}): Promise<{
+  sessionToken: string;
+  categories: CategoryItem[];
+  liveChannels?: LiveChannel[];
+  vodItems?: VodItem[];
+  seriesItems?: SeriesItem[];
+}> {
+  const payload = await postJson<{
+    sessionToken: string | null;
+    categories: Record<string, unknown>[];
+    items: Record<string, unknown>[];
+  }>('/api/my-xtream/device/xtream-catalog', {
+    deviceId: params.deviceId,
+    code: params.code,
+    type: params.type,
   });
-  return { sessionToken: payload.sessionToken, categories, seriesItems };
+
+  return mapCatalogPayload(params.type, payload);
 }
 
 export async function fetchShortEpg(params: {
@@ -143,24 +185,20 @@ export async function fetchShortEpg(params: {
   }
 }
 
-export async function fetchSeriesEpisodes(params: {
-  account: SavedAccount;
-  sessionToken?: string;
-  seriesId: string;
-}): Promise<Record<string, SeriesEpisode[]>> {
-  const res = await postJson<{
-    data?: {
-      episodes?: Record<string, Record<string, unknown>[]>;
-    };
-  }>('/api/xtream/series-info', {
-    serverUrl: params.account.serverUrl,
-    username: params.account.username,
-    password: params.account.password,
-    sessionToken: params.sessionToken,
-    seriesId: params.seriesId,
-  });
+export async function fetchDeviceShortEpg(params: {
+  deviceId: string;
+  code?: string;
+  streamId: string;
+}): Promise<EpgListing[]> {
+  try {
+    const data = await postJson<{ listings: EpgListing[] }>('/api/my-xtream/device/epg', params);
+    return Array.isArray(data.listings) ? data.listings : [];
+  } catch {
+    return [];
+  }
+}
 
-  const rawEpisodes = res.data?.episodes || {};
+function mapSeriesEpisodes(rawEpisodes: Record<string, Record<string, unknown>[]>): Record<string, SeriesEpisode[]> {
   const result: Record<string, SeriesEpisode[]> = {};
 
   for (const [season, list] of Object.entries(rawEpisodes)) {
@@ -179,6 +217,40 @@ export async function fetchSeriesEpisodes(params: {
     });
   }
   return result;
+}
+
+export async function fetchSeriesEpisodes(params: {
+  account: SavedAccount;
+  sessionToken?: string;
+  seriesId: string;
+}): Promise<Record<string, SeriesEpisode[]>> {
+  const res = await postJson<{
+    data?: {
+      episodes?: Record<string, Record<string, unknown>[]>;
+    };
+  }>('/api/xtream/series-info', {
+    serverUrl: params.account.serverUrl,
+    username: params.account.username,
+    password: params.account.password,
+    sessionToken: params.sessionToken,
+    seriesId: params.seriesId,
+  });
+
+  return mapSeriesEpisodes(res.data?.episodes || {});
+}
+
+export async function fetchDeviceSeriesEpisodes(params: {
+  deviceId: string;
+  code?: string;
+  seriesId: string;
+}): Promise<Record<string, SeriesEpisode[]>> {
+  const res = await postJson<{
+    data?: {
+      episodes?: Record<string, Record<string, unknown>[]>;
+    };
+  }>('/api/my-xtream/device/series-info', params);
+
+  return mapSeriesEpisodes(res.data?.episodes || {});
 }
 
 export async function fetchM3uFromUrl(url: string, sessionToken?: string): Promise<{ sessionToken: string; content: string }> {

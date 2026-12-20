@@ -845,7 +845,28 @@ async function startServer() {
     }
   });
 
-  const { panelRouter, xtreamServerRouter } = createMyXtreamRouter();
+  const { panelRouter, xtreamServerRouter } = createMyXtreamRouter({
+    normalizeServerBaseUrl,
+    getCandidateServerUrls,
+    validatePublicHttpUrl,
+    fetchXtreamJson,
+    buildPlayerApiUrl,
+    formatFetchError,
+    createUpstreamSession: (baseUrl, username, password) => {
+      for (const existing of sessions.values()) {
+        if (
+          existing.baseUrl === baseUrl &&
+          existing.username === username &&
+          existing.password === password &&
+          Date.now() - existing.lastUsedAt <= SESSION_TTL_MS
+        ) {
+          existing.lastUsedAt = Date.now();
+          return existing.id;
+        }
+      }
+      return getOrCreateSession(undefined, baseUrl, username, password).id;
+    },
+  });
   app.use('/api/my-xtream', express.json({ limit: '5mb' }), panelRouter);
   app.use(xtreamServerRouter);
 
@@ -858,8 +879,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-store, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, must-revalidate');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
