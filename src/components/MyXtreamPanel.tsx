@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { SavedAccount } from '../types';
+import { LiveChannel, SavedAccount } from '../types';
 import {
   buildWhatsAppShareUrl,
   SUBSCRIPTION_PLAN_LABELS,
@@ -71,6 +71,15 @@ interface ActivationCode {
   createdAt: number;
   activatedAt: number | null;
   expiresAt: number | null;
+  upstreamSource?: {
+    connected: boolean;
+    label: string;
+    serverUrl: string;
+    username: string;
+    updatedAt: number;
+    liveCount?: number | null;
+    categoryCount?: number | null;
+  } | null;
 }
 
 interface GeneratedCredentials {
@@ -88,10 +97,13 @@ interface UpstreamSourceInfo {
   serverUrl: string;
   username: string;
   updatedAt: number;
+  liveCount?: number | null;
+  categoryCount?: number | null;
 }
 
 interface MyXtreamPanelProps {
   activeAccount?: SavedAccount | null;
+  activeLiveChannels?: LiveChannel[];
   onPlayPersonalChannel: (channel: {
     name: string;
     url: string;
@@ -132,6 +144,7 @@ function unixToDateInput(unixSec: number | null): string {
 
 export function MyXtreamPanel({
   activeAccount,
+  activeLiveChannels,
   onPlayPersonalChannel,
   onPlayAllPersonalChannels,
 }: MyXtreamPanelProps) {
@@ -157,7 +170,11 @@ export function MyXtreamPanel({
   const [upUsername, setUpUsername] = useState('');
   const [upPassword, setUpPassword] = useState('');
   const [showInlineUpstreamForm, setShowInlineUpstreamForm] = useState(false);
+  const [showInlineM3uForm, setShowInlineM3uForm] = useState(false);
+  const [m3uImportUrl, setM3uImportUrl] = useState('');
+  const [importingM3u, setImportingM3u] = useState(false);
   const autoLinkAttemptedRef = useRef<string | null>(null);
+  const autoM3uSyncRef = useRef<string | null>(null);
   const [loadingData, setLoadingData] = useState<boolean>(false);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [panelNotice, setPanelNotice] = useState<string | null>(null);
@@ -175,6 +192,18 @@ export function MyXtreamPanel({
   const [codeSearch, setCodeSearch] = useState('');
   const [editingCodeExpiryId, setEditingCodeExpiryId] = useState<number | null>(null);
   const [editingCodeExpiryDate, setEditingCodeExpiryDate] = useState('');
+  const [editingCodeUpstreamId, setEditingCodeUpstreamId] = useState<number | null>(null);
+  const [devUpLabel, setDevUpLabel] = useState('');
+  const [devUpServerUrl, setDevUpServerUrl] = useState('');
+  const [devUpUsername, setDevUpUsername] = useState('');
+  const [devUpPassword, setDevUpPassword] = useState('');
+  const [savingDevUpstream, setSavingDevUpstream] = useState(false);
+
+  // Optional per-device Xtream while creating a new code/device
+  const [attachXtreamOnCreate, setAttachXtreamOnCreate] = useState(false);
+  const [newCodeUpServerUrl, setNewCodeUpServerUrl] = useState('');
+  const [newCodeUpUsername, setNewCodeUpUsername] = useState('');
+  const [newCodeUpPassword, setNewCodeUpPassword] = useState('');
 
   // Channel form state
   const [chName, setChName] = useState('');
@@ -329,6 +358,91 @@ export function MyXtreamPanel({
               })
               .finally(() => setSyncingUpstream(false));
           }
+        } else if (
+          !data.upstreamSource?.connected &&
+          (data.channels?.length ?? 0) === 0 &&
+          activeAccount?.type === 'm3u'
+        ) {
+          const syncKey = activeAccount.m3uUrl
+            ? `m3u-url:${activeAccount.m3uUrl}`
+            : activeLiveChannels && activeLiveChannels.length > 0
+              ? `m3u-mem:${activeAccount.id}:${activeLiveChannels.length}`
+              : null;
+          if (syncKey && autoM3uSyncRef.current !== syncKey) {
+            autoM3uSyncRef.current = syncKey;
+            setImportingM3u(true);
+            const runSync = activeAccount.m3uUrl
+              ? fetch('/api/my-xtream/channels/import-url', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    url: activeAccount.m3uUrl,
+                    defaultCategoryName: activeAccount.label,
+                    type: 'live',
+                  }),
+                })
+              : (() => {
+                  const lines = ['#EXTM3U'];
+                  for (const ch of activeLiveChannels || []) {
+                    if (!ch.directUrl) continue;
+                    const safeName = (ch.name || 'Channel').replace(/[\r\n,]+/g, ' ').trim();
+                    const safeGroup = (ch.categoryName || activeAccount.label || 'کەناڵە گشتییەکان')
+                      .replace(/[\r\n"]+/g, ' ')
+                      .trim();
+                    const safeLogo = (ch.icon || '').replace(/[\r\n"]+/g, '').trim();
+                    const logoAttr = safeLogo ? ` tvg-logo="${safeLogo}"` : '';
+                    lines.push(`#EXTINF:-1${logoAttr} group-title="${safeGroup}",${safeName}`);
+                    lines.push(ch.directUrl);
+                  }
+                  if (lines.length <= 1) return null;
+                  return fetch('/api/my-xtream/channels/bulk', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      text: lines.join('\n'),
+                      defaultCategoryName: activeAccount.label,
+                      type: 'live',
+                    }),
+                  });
+                })();
+
+            if (runSync) {
+              runSync
+                .then(async (syncRes) => {
+                  if (!syncRes.ok) return;
+                  const syncData = (await syncRes.json()) as {
+                    addedCount?: number;
+                    channels?: MyChannel[];
+                    categories?: MyCategory[];
+                  };
+                  if (syncData.channels) setChannels(syncData.channels);
+                  if (syncData.categories) {
+                    setCategories(syncData.categories);
+                    if (syncData.categories.length) {
+                      setChCatId((prev) => prev || syncData.categories![0].id);
+                      setBulkMoveTargetCat((prev) => prev || syncData.categories![0].id);
+                    }
+                  }
+                  if ((syncData.addedCount ?? 0) > 0) {
+                    showTempNotice(
+                      `${syncData.addedCount} کەناڵی M3U بە شێوەی خۆکار بۆ هەموو ئامێرە چالاککراوەکان زیاد کران.`
+                    );
+                  }
+                })
+                .catch(() => {
+                  // silent auto-sync retry remains available via the button
+                })
+                .finally(() => setImportingM3u(false));
+            } else {
+              setImportingM3u(false);
+            }
+          }
         }
       } catch (err) {
         setPanelError(err instanceof Error ? err.message : 'هەڵە لە بارکردنی پانێڵ.');
@@ -336,7 +450,7 @@ export function MyXtreamPanel({
         setLoadingData(false);
       }
     },
-    [activeAccount]
+    [activeAccount, activeLiveChannels]
   );
 
   useEffect(() => {
@@ -411,8 +525,9 @@ export function MyXtreamPanel({
   };
 
   const buildShareMessage = (c: ActivationCode) => {
-    const link = serverUrl || window.location.origin;
-    return `کۆدی چالاککردنی IBO iptv\nکۆد: ${c.code}\nماوە: ${formatCodePlanLabel(c)}\nبەستەری بەرنامە: ${link}`;
+    const base = (serverUrl || window.location.origin).replace(/\/+$/, '');
+    const directLink = `${base}/?code=${encodeURIComponent(c.code)}`;
+    return `کۆدی چالاککردنی IBO iptv\nکۆد: ${c.code}\nماوە: ${formatCodePlanLabel(c)}\nبەستەری چالاککردنی ڕاستەوخۆ:\n${directLink}`;
   };
 
   const linkUpstreamFromAccount = useCallback(
@@ -440,7 +555,12 @@ export function MyXtreamPanel({
         }
         setUpstreamSource(data.upstreamSource || null);
         if (!quiet) {
-          showTempNotice('هەژماری Xtream بەسترایەوە — هەموو کەناڵ و فیلمەکان لای ئامێرە چالاککراوەکان دەردەکەون.');
+          const count = data.upstreamSource?.liveCount;
+          showTempNotice(
+            typeof count === 'number' && count > 0
+              ? `هەژماری Xtream بەسترایەوە — ${count.toLocaleString('en-US')} کەناڵ ئامادەن بۆ هەموو ئامێرە چالاککراوەکان.`
+              : 'هەژماری Xtream بەسترایەوە — هەموو کەناڵ و فیلمەکان لای ئامێرە چالاککراوەکان دەردەکەون.'
+          );
         }
         return true;
       } catch {
@@ -453,14 +573,224 @@ export function MyXtreamPanel({
     [authHeaders]
   );
 
+  const syncM3uToPanel = useCallback(
+    async (overrideUrl?: string, quiet = false): Promise<number> => {
+      const targetUrl = (overrideUrl ?? activeAccount?.m3uUrl ?? '').trim();
+      setImportingM3u(true);
+      if (!quiet) setPanelError(null);
+      try {
+        let res: Response;
+        if (targetUrl) {
+          res = await fetch('/api/my-xtream/channels/import-url', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({
+              url: targetUrl,
+              defaultCategoryName: activeAccount?.label || 'کەناڵە گشتییەکان',
+              type: 'live',
+            }),
+          });
+        } else if (activeLiveChannels && activeLiveChannels.length > 0) {
+          const lines = ['#EXTM3U'];
+          for (const ch of activeLiveChannels) {
+            if (!ch.directUrl) continue;
+            const safeName = (ch.name || 'Channel').replace(/[\r\n,]+/g, ' ').trim();
+            const safeGroup = (ch.categoryName || activeAccount?.label || 'کەناڵە گشتییەکان')
+              .replace(/[\r\n"]+/g, ' ')
+              .trim();
+            const safeLogo = (ch.icon || '').replace(/[\r\n"]+/g, '').trim();
+            const logoAttr = safeLogo ? ` tvg-logo="${safeLogo}"` : '';
+            lines.push(`#EXTINF:-1${logoAttr} group-title="${safeGroup}",${safeName}`);
+            lines.push(ch.directUrl);
+          }
+          if (lines.length <= 1) {
+            if (!quiet) setPanelError('هیچ کەناڵێکی پەیوەست بە بەستەر نەدۆزرایەوە.');
+            return 0;
+          }
+          res = await fetch('/api/my-xtream/channels/bulk', {
+            method: 'POST',
+            headers: authHeaders(),
+            body: JSON.stringify({
+              text: lines.join('\n'),
+              defaultCategoryName: activeAccount?.label || 'کەناڵە گشتییەکان',
+              type: 'live',
+            }),
+          });
+        } else {
+          if (!quiet) setPanelError('تکایە بەستەری M3U بنووسە.');
+          return 0;
+        }
+        const data = (await res.json()) as {
+          addedCount?: number;
+          channels?: MyChannel[];
+          categories?: MyCategory[];
+          error?: string;
+        };
+        if (!res.ok) {
+          if (!quiet) setPanelError(data.error || 'نەتوانرا کەناڵەکانی M3U بهێنرێن.');
+          return 0;
+        }
+        if (data.channels) setChannels(data.channels);
+        if (data.categories) {
+          setCategories(data.categories);
+          if (data.categories.length) {
+            setChCatId((prev) => prev || data.categories![0].id);
+            setBulkMoveTargetCat((prev) => prev || data.categories![0].id);
+          }
+        }
+        const added = data.addedCount ?? 0;
+        if (!quiet) {
+          showTempNotice(
+            added > 0
+              ? `${added} کەناڵی نوێ زیاد کران — ئێستا لای هەموو ئامێرە چالاککراوەکان دەردەکەون.`
+              : 'هەموو کەناڵەکانی ئەم بەستەرە پێشتر زیاد کراون.'
+          );
+        }
+        return added;
+      } catch {
+        if (!quiet) setPanelError('هەڵە لە هاوردەکردنی بەستەری M3U.');
+        return 0;
+      } finally {
+        setImportingM3u(false);
+      }
+    },
+    [activeAccount, activeLiveChannels, authHeaders]
+  );
+
+  const handleInlineM3uImportSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = m3uImportUrl.trim();
+    if (!cleaned) {
+      setPanelError('تکایە بەستەری M3U بنووسە.');
+      return;
+    }
+    const added = await syncM3uToPanel(cleaned, false);
+    if (added > 0) {
+      setM3uImportUrl('');
+      setShowInlineM3uForm(false);
+    }
+  };
+
+  const splitXtreamUrl = (value: string): { serverUrl: string; username?: string; password?: string } => {
+    const cleaned = value.trim();
+    if (!cleaned.includes('username=') && !cleaned.includes('password=')) {
+      return { serverUrl: value };
+    }
+    try {
+      const parsed = new URL(cleaned);
+      const u = parsed.searchParams.get('username')?.trim();
+      const p = parsed.searchParams.get('password')?.trim();
+      if (u || p) {
+        return { serverUrl: parsed.origin, username: u || undefined, password: p || undefined };
+      }
+    } catch {
+      // ignore incomplete URL while typing
+    }
+    return { serverUrl: value };
+  };
+
+  const handleUpstreamServerUrlChange = (value: string) => {
+    const parts = splitXtreamUrl(value);
+    setUpServerUrl(parts.serverUrl);
+    if (parts.username) setUpUsername(parts.username);
+    if (parts.password) setUpPassword(parts.password);
+  };
+
+  const handleDevUpServerUrlChange = (value: string) => {
+    const parts = splitXtreamUrl(value);
+    setDevUpServerUrl(parts.serverUrl);
+    if (parts.username) setDevUpUsername(parts.username);
+    if (parts.password) setDevUpPassword(parts.password);
+  };
+
+  const handleNewCodeUpServerUrlChange = (value: string) => {
+    const parts = splitXtreamUrl(value);
+    setNewCodeUpServerUrl(parts.serverUrl);
+    if (parts.username) setNewCodeUpUsername(parts.username);
+    if (parts.password) setNewCodeUpPassword(parts.password);
+  };
+
+  const handleSaveDeviceUpstream = async (codeId: number) => {
+    setPanelError(null);
+    const parsed = splitXtreamUrl(devUpServerUrl);
+    const serverUrlClean = parsed.serverUrl.trim();
+    const userClean = (devUpUsername.trim() || parsed.username || '').trim();
+    const passClean = (devUpPassword.trim() || parsed.password || '').trim();
+    if (!serverUrlClean || !userClean || !passClean) {
+      setPanelError('تکایە ناونیشانی سێرڤەر، ناوی بەکارهێنەر و وشەی نهێنی Xtream بنووسە (یان بەستەری get.php لێرە دابنێ).');
+      return;
+    }
+    setSavingDevUpstream(true);
+    try {
+      const res = await fetch(`/api/my-xtream/activation-codes/${codeId}/upstream`, {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          label: devUpLabel.trim(),
+          serverUrl: serverUrlClean,
+          username: userClean,
+          password: passClean,
+        }),
+      });
+      const data = (await res.json()) as { code?: ActivationCode; error?: string };
+      if (!res.ok || !data.code) throw new Error(data.error || 'نەتوانرا Xtream بۆ ئەم ئامێرە زیاد بکرێت.');
+      setActivationCodes((prev) => prev.map((c) => (c.id === codeId ? data.code! : c)));
+      setEditingCodeUpstreamId(null);
+      setDevUpLabel('');
+      setDevUpServerUrl('');
+      setDevUpUsername('');
+      setDevUpPassword('');
+      const count = data.code.upstreamSource?.liveCount;
+      showTempNotice(
+        typeof count === 'number' && count > 0
+          ? `Xtream بۆ ئەم ئامێرە زیاد کرا — ${count.toLocaleString('en-US')} کەناڵ راستەوخۆ دەچێتە لای.`
+          : 'Xtream بە سەرکەوتوویی بۆ ئەم ئامێرە زیاد کرا.'
+      );
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'هەڵە لە زیادکردنی Xtream بۆ ئامێر.');
+    } finally {
+      setSavingDevUpstream(false);
+    }
+  };
+
+  const handleRemoveDeviceUpstream = async (codeId: number) => {
+    setSavingDevUpstream(true);
+    setPanelError(null);
+    try {
+      const res = await fetch(`/api/my-xtream/activation-codes/${codeId}/upstream`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+      });
+      const data = (await res.json()) as { code?: ActivationCode; error?: string };
+      if (!res.ok || !data.code) throw new Error(data.error || 'نەتوانرا Xtreamـی ئامێر لاببرێت.');
+      setActivationCodes((prev) => prev.map((c) => (c.id === codeId ? data.code! : c)));
+      setEditingCodeUpstreamId(null);
+      showTempNotice('Xtreamـی تایبەتی ئەم ئامێرە لابرا.');
+    } catch (err) {
+      setPanelError(err instanceof Error ? err.message : 'هەڵە لە لابردنی Xtream.');
+    } finally {
+      setSavingDevUpstream(false);
+    }
+  };
+
   const handleInlineUpstreamSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setPanelError(null);
-    const serverUrlClean = upServerUrl.trim();
-    const userClean = upUsername.trim();
-    const passClean = upPassword.trim();
+    let serverUrlClean = upServerUrl.trim();
+    let userClean = upUsername.trim();
+    let passClean = upPassword.trim();
+    if (serverUrlClean.includes('username=') || serverUrlClean.includes('password=')) {
+      try {
+        const parsed = new URL(serverUrlClean);
+        userClean = userClean || parsed.searchParams.get('username')?.trim() || '';
+        passClean = passClean || parsed.searchParams.get('password')?.trim() || '';
+        serverUrlClean = parsed.origin;
+      } catch {
+        // leave for server validation
+      }
+    }
     if (!serverUrlClean || !userClean || !passClean) {
-      setPanelError('تکایە ناونیشانی سێرڤەر، ناوی بەکارهێنەر و وشەی نهێنی Xtream بنووسە.');
+      setPanelError('تکایە ناونیشانی سێرڤەر، ناوی بەکارهێنەر و وشەی نهێنی Xtream بنووسە (یان بەستەری تەواوی get.php لێرە دابنێ).');
       return;
     }
     setSyncingUpstream(true);
@@ -483,7 +813,12 @@ export function MyXtreamPanel({
       setUpUsername('');
       setUpPassword('');
       setShowInlineUpstreamForm(false);
-      showTempNotice('هەژماری Xtream بەسترایەوە — ئێستا هەموو کەناڵ و فیلم و زنجیرەکان لای ئامێرە چالاککراوەکان دەردەکەون.');
+      const count = data.upstreamSource?.liveCount;
+      showTempNotice(
+        typeof count === 'number' && count > 0
+          ? `هەژماری Xtream بەسترایەوە — ${count.toLocaleString('en-US')} کەناڵ ئێستا بۆ هەموو ئامێرە چالاککراوەکان ئامادەن.`
+          : 'هەژماری Xtream بەسترایەوە — ئێستا هەموو کەناڵ و فیلم و زنجیرەکان لای ئامێرە چالاککراوەکان دەردەکەون.'
+      );
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : 'هەڵە لە بەستنەوەی هەژماری Xtream.');
     } finally {
@@ -538,8 +873,15 @@ export function MyXtreamPanel({
     setSavingCode(true);
     try {
       let autoLinked = false;
+      let autoImportedCount = 0;
       if (!upstreamSource?.connected && activeAccount?.type === 'xtream') {
         autoLinked = await linkUpstreamFromAccount(activeAccount, true);
+      } else if (
+        !upstreamSource?.connected &&
+        channels.length === 0 &&
+        activeAccount?.type === 'm3u'
+      ) {
+        autoImportedCount = await syncM3uToPanel(undefined, true);
       }
 
       const res = await fetch('/api/my-xtream/activation-codes', {
@@ -560,17 +902,63 @@ export function MyXtreamPanel({
         error?: string;
       };
       if (!res.ok) throw new Error(data.error || 'هەڵە لە دروستکردنی کۆد.');
-      if (data.activationCodes) setActivationCodes(data.activationCodes);
-      if (data.created) setFreshCodes(data.created);
+
+      let updatedCodes = data.activationCodes || [];
+      let assignedXtreamCount: number | null = null;
+      const createParsed = attachXtreamOnCreate ? splitXtreamUrl(newCodeUpServerUrl) : null;
+      const createServer = createParsed?.serverUrl.trim() || '';
+      const createUser = (newCodeUpUsername.trim() || createParsed?.username || '').trim();
+      const createPass = (newCodeUpPassword.trim() || createParsed?.password || '').trim();
+
+      if (attachXtreamOnCreate && createServer && createUser && createPass && data.created?.length) {
+        const results = await Promise.all(
+          data.created.map(async (fc) => {
+            const upRes = await fetch(`/api/my-xtream/activation-codes/${fc.id}/upstream`, {
+              method: 'PUT',
+              headers: authHeaders(),
+              body: JSON.stringify({
+                label: codeLabel.trim(),
+                serverUrl: createServer,
+                username: createUser,
+                password: createPass,
+              }),
+            });
+            if (!upRes.ok) {
+              const upErr = (await upRes.json().catch(() => ({}))) as { error?: string };
+              throw new Error(upErr.error || 'کۆدەکە دروست کرا، بەڵام نەتوانرا Xtreamـەکە ببەسترێتەوە.');
+            }
+            const upData = (await upRes.json()) as { code?: ActivationCode };
+            return upData.code || fc;
+          })
+        );
+        const byId = new Map(results.map((r) => [r.id, r]));
+        updatedCodes = updatedCodes.map((c) => byId.get(c.id) || c);
+        assignedXtreamCount = results[0]?.upstreamSource?.liveCount ?? null;
+        if (data.created) setFreshCodes(results);
+        setNewCodeUpServerUrl('');
+        setNewCodeUpUsername('');
+        setNewCodeUpPassword('');
+        setAttachXtreamOnCreate(false);
+      } else if (data.created) {
+        setFreshCodes(data.created);
+      }
+
+      setActivationCodes(updatedCodes);
       setCodeLabel('');
       setCodeDeviceId('');
       setCodeCount('1');
       showTempNotice(
-        autoLinked
-          ? 'کۆدەکە دروست کرا و هەموو کەناڵەکانی هەژمارەکەت بۆ ئەم ئامێرە ئامادە کران.'
-          : data.created?.length === 1
-            ? 'کۆدی چالاککردن بە سەرکەوتوویی دروست کرا.'
-            : `${data.created?.length || 0} کۆدی چالاککردن دروست کران.`
+        attachXtreamOnCreate && createServer && createUser && createPass
+          ? typeof assignedXtreamCount === 'number' && assignedXtreamCount > 0
+            ? `ئامێرەکە چالاک کرا و ${assignedXtreamCount.toLocaleString('en-US')} کەناڵی Xtream بۆ زیاد کرا.`
+            : 'ئامێرەکە چالاک کرا و Xtream بۆ زیاد کرا.'
+          : autoLinked
+            ? 'کۆدەکە دروست کرا و هەموو کەناڵەکانی هەژمارەکەت بۆ ئەم ئامێرە ئامادە کران.'
+            : autoImportedCount > 0
+              ? `کۆدەکە دروست کرا و ${autoImportedCount} کەناڵی M3U بۆ هەموو ئامێرەکان ئامادە کران.`
+              : data.created?.length === 1
+                ? 'کۆدی چالاککردن بە سەرکەوتوویی دروست کرا.'
+                : `${data.created?.length || 0} کۆدی چالاککردن دروست کران.`
       );
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : 'هەڵە لە دروستکردنی کۆد.');
@@ -1234,14 +1622,14 @@ export function MyXtreamPanel({
                   <div className="space-y-0.5 min-w-0">
                     <p className="text-sm font-semibold text-[#86EFAC]">
                       کەناڵەکانت بەستراونەتەوە: {upstreamSource.label}
+                      {typeof upstreamSource.liveCount === 'number' && upstreamSource.liveCount > 0 && (
+                        <span className="font-mono text-xs text-[#D1FAE5] mr-2">
+                          ({upstreamSource.liveCount.toLocaleString('en-US')} کەناڵ)
+                        </span>
+                      )}
                     </p>
                     <p className="text-xs text-[#D1FAE5]/80 leading-relaxed">
                       هەر ئامێرێک چالاک بکەیت یەکسەر هەموو کەناڵ، فیلم و زنجیرەکانی ئەم هەژمارەی لای دەردەکەوێت بێ ئەوەی Xtream لێ بدات.
-                      {!upstreamSource.persistent && (
-                        <span className="block text-[#FDE68A] mt-1">
-                          تێبینی: بۆ ئەوەی دوای نوێکردنەوەی ماڵپەڕەکەش هەر بەسترابێتەوە، دەتوانیت زانیارییەکانی UPSTREAM_XTREAM لە Settings زیاد بکەیت.
-                        </span>
-                      )}
                     </p>
                   </div>
                 </div>
@@ -1294,27 +1682,82 @@ export function MyXtreamPanel({
                   <span>بەستنەوەی کەناڵەکانم بۆ ئامێرەکان</span>
                 </button>
               </div>
+            ) : activeAccount?.type === 'm3u' && channels.length === 0 ? (
+              <div className="bg-[#E59A24]/10 border border-[#E59A24]/35 rounded-xl p-4 sm:p-5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle className="w-5 h-5 text-[#E59A24] shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-semibold text-[#FDE68A]">
+                      کەناڵەکانی M3U ({activeAccount.label}) ئامادەن بۆ زیادکردن بۆ ئامێرەکان
+                    </p>
+                    <p className="text-xs text-[#F1F3F7]/80 leading-relaxed">
+                      بە کلیکێک هەموو کەناڵەکانی ئەم لیستەی M3U دەخرێنە ناو پانێڵ و لای هەر ئامێرێکی چالاککراو راستەوخۆ دەردەکەون.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={importingM3u}
+                  onClick={() => syncM3uToPanel(undefined, false)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[#E59A24] hover:bg-[#F0A833] text-[#0B0D11] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {importingM3u && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>زیادکردنی کەناڵەکانی M3U بۆ ئامێرەکان</span>
+                </button>
+              </div>
             ) : (
-              <div className="bg-[#E59A24]/10 border border-[#E59A24]/35 rounded-xl p-4 sm:p-5 space-y-4">
+              <div
+                className={
+                  channels.length > 0
+                    ? 'bg-[#161E18] border border-[#22C55E]/35 rounded-xl p-4 sm:p-5 space-y-4'
+                    : 'bg-[#E59A24]/10 border border-[#E59A24]/35 rounded-xl p-4 sm:p-5 space-y-4'
+                }
+              >
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    <AlertCircle className="w-5 h-5 text-[#E59A24] shrink-0 mt-0.5" />
+                    {channels.length > 0 ? (
+                      <Check className="w-5 h-5 text-[#22C55E] shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-5 h-5 text-[#E59A24] shrink-0 mt-0.5" />
+                    )}
                     <div className="space-y-0.5">
-                      <p className="text-sm font-semibold text-[#FDE68A]">
-                        هەژماری Xtream ـەکەت لێرە ببەستەرەوە بۆ هەموو ئامێرەکان
+                      <p
+                        className={`text-sm font-semibold ${
+                          channels.length > 0 ? 'text-[#86EFAC]' : 'text-[#FDE68A]'
+                        }`}
+                      >
+                        {channels.length > 0
+                          ? `${channels.length} کەناڵ ئامادەن بۆ هەموو ئامێرە چالاککراوەکان`
+                          : 'هەژماری Xtream یان بەستەری M3U لێرە ببەستەرەوە بۆ هەموو ئامێرەکان'}
                       </p>
                       <p className="text-xs text-[#F1F3F7]/80 leading-relaxed">
-                        دوای بەستنەوەی یەکجار، هەر کەسێک کۆدەکەت چالاک بکات گشت کەناڵ و فیلم و زنجیرەکانی لای دەردەکەوێت بێ ئەوەی هیچ Xtream ـێک داخل بکات.
+                        {channels.length > 0
+                          ? 'هەر کەسێک کۆدەکەت چالاک بکات راستەوخۆ ئەم کەناڵانەی لای دەردەکەوێت. دەتوانیت بەستەری M3U یان Xtream ـیش زیاد بکەیت.'
+                          : 'دوای بەستنەوەی یەکجار، هەر کەسێک کۆدەکەت چالاک بکات گشت کەناڵەکانی لای دەردەکەوێت بێ ئەوەی هیچ شتێک داخل بکات.'}
                       </p>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => setShowInlineUpstreamForm((v) => !v)}
+                      onClick={() => {
+                        setShowInlineUpstreamForm((v) => !v);
+                        setShowInlineM3uForm(false);
+                      }}
                       className="px-4 py-2 text-xs font-semibold rounded-md bg-[#E59A24] hover:bg-[#F0A833] text-[#0B0D11] whitespace-nowrap cursor-pointer"
                     >
                       {showInlineUpstreamForm ? 'داخستن' : 'بەستنەوەی Xtream'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowInlineM3uForm((v) => !v);
+                        setShowInlineUpstreamForm(false);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#1A202C] hover:bg-[#252D3D] border border-white/[0.15] text-[#F1F3F7] whitespace-nowrap cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{showInlineM3uForm ? 'داخستن' : 'هاوردەکردنی M3U'}</span>
                     </button>
                     <button
                       type="button"
@@ -1325,6 +1768,31 @@ export function MyXtreamPanel({
                     </button>
                   </div>
                 </div>
+
+                {showInlineM3uForm && (
+                  <form
+                    onSubmit={handleInlineM3uImportSubmit}
+                    className="flex flex-col sm:flex-row gap-2.5 pt-3 border-t border-white/[0.12]"
+                  >
+                    <input
+                      type="url"
+                      dir="ltr"
+                      value={m3uImportUrl}
+                      onChange={(e) => setM3uImportUrl(e.target.value)}
+                      placeholder="https://example.com/playlist.m3u"
+                      required
+                      className="flex-1 px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded-md text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={importingM3u}
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-[#22C55E] hover:bg-[#16A34A] text-[#06210E] disabled:opacity-60 whitespace-nowrap cursor-pointer"
+                    >
+                      {importingM3u && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>هێنان و زیادکردن بۆ ئامێرەکان</span>
+                    </button>
+                  </form>
+                )}
 
                 {showInlineUpstreamForm && (
                   <form
@@ -1342,8 +1810,8 @@ export function MyXtreamPanel({
                       type="text"
                       dir="ltr"
                       value={upServerUrl}
-                      onChange={(e) => setUpServerUrl(e.target.value)}
-                      placeholder="http://server.com:80"
+                      onChange={(e) => handleUpstreamServerUrlChange(e.target.value)}
+                      placeholder="http://server.com:80 یان بەستەری get.php"
                       required
                       className="px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded-md text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
                     />
@@ -1566,6 +2034,53 @@ export function MyXtreamPanel({
                   </div>
                 )}
 
+                <div className="pt-2 border-t border-white/[0.08] space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setAttachXtreamOnCreate((v) => !v)}
+                    className="w-full flex items-center justify-between gap-2 text-xs text-[#E59A24] hover:text-[#F5B74F] font-medium cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>زیادکردنی Xtream بۆ ئەم ئامێرە (ئارەزوومەندانە)</span>
+                    </span>
+                    <span className="text-[11px] shrink-0">{attachXtreamOnCreate ? 'داخستن' : '+ زیادکردن'}</span>
+                  </button>
+
+                  {attachXtreamOnCreate && (
+                    <div className="space-y-2 p-3 rounded-md bg-[#14171E] border border-[#E59A24]/30">
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={newCodeUpServerUrl}
+                        onChange={(e) => handleNewCodeUpServerUrlChange(e.target.value)}
+                        placeholder="http://server.com:80 یان get.php"
+                        className="w-full px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={newCodeUpUsername}
+                          onChange={(e) => setNewCodeUpUsername(e.target.value)}
+                          placeholder="Username"
+                          autoComplete="off"
+                          className="w-full px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                        />
+                        <input
+                          type="password"
+                          dir="ltr"
+                          value={newCodeUpPassword}
+                          onChange={(e) => setNewCodeUpPassword(e.target.value)}
+                          placeholder="Password"
+                          autoComplete="off"
+                          className="w-full px-3 py-2 text-xs font-mono bg-[#0E1116] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="submit"
                   disabled={savingCode}
@@ -1603,6 +2118,8 @@ export function MyXtreamPanel({
                     {filteredCodes.map((c) => {
                       const st = getCodeStatusLabel(c);
                       const isEditingExpiry = editingCodeExpiryId === c.id;
+                      const isEditingUpstream = editingCodeUpstreamId === c.id;
+                      const devUp = c.upstreamSource;
                       return (
                         <div key={c.id} className="px-4 py-3.5 space-y-2.5 hover:bg-white/[0.02]">
                           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1628,6 +2145,17 @@ export function MyXtreamPanel({
                                   <>
                                     <span aria-hidden="true">·</span>
                                     <span className="font-mono tabular-nums">تا {formatDate(c.expiresAt)}</span>
+                                  </>
+                                )}
+                                {devUp?.connected && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="text-[#86EFAC] font-medium">
+                                      Xtream: {devUp.label}
+                                      {typeof devUp.liveCount === 'number' && devUp.liveCount > 0
+                                        ? ` (${devUp.liveCount.toLocaleString('en-US')})`
+                                        : ''}
+                                    </span>
                                   </>
                                 )}
                               </div>
@@ -1658,9 +2186,35 @@ export function MyXtreamPanel({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  if (isEditingUpstream) {
+                                    setEditingCodeUpstreamId(null);
+                                  } else {
+                                    setEditingCodeExpiryId(null);
+                                    setEditingCodeUpstreamId(c.id);
+                                    setDevUpLabel(devUp?.label || '');
+                                    setDevUpServerUrl(devUp?.serverUrl || '');
+                                    setDevUpUsername(devUp?.username || '');
+                                    setDevUpPassword('');
+                                  }
+                                }}
+                                title="زیادکردنی Xtream بۆ ئەم ئامێرە"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded cursor-pointer ${
+                                  devUp?.connected
+                                    ? 'bg-[#22C55E]/15 hover:bg-[#22C55E]/25 text-[#86EFAC]'
+                                    : 'bg-[#E59A24]/15 hover:bg-[#E59A24]/25 text-[#FDE68A]'
+                                }`}
+                              >
+                                <KeyRound className="w-3 h-3" />
+                                <span>{devUp?.connected ? 'Xtream ✓' : '+ Xtream'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => {
                                   if (isEditingExpiry) {
                                     setEditingCodeExpiryId(null);
                                   } else {
+                                    setEditingCodeUpstreamId(null);
                                     setEditingCodeExpiryId(c.id);
                                     setEditingCodeExpiryDate(unixToDateInput(c.expiresAt));
                                   }
@@ -1722,6 +2276,93 @@ export function MyXtreamPanel({
                               </button>
                             </div>
                           </div>
+
+                          {isEditingUpstream && (
+                            <div className="space-y-2.5 pt-2.5 border-t border-[#E59A24]/25 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[#FDE68A] font-medium">
+                                  زیادکردنی Xtream تایبەت بەم ئامێرە ({c.boundDeviceId || c.code})
+                                </span>
+                                {activeAccount?.type === 'xtream' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDevUpLabel(activeAccount.label || '');
+                                      setDevUpServerUrl(activeAccount.serverUrl || '');
+                                      setDevUpUsername(activeAccount.username || '');
+                                      setDevUpPassword(activeAccount.password || '');
+                                    }}
+                                    className="text-[11px] text-[#E59A24] hover:text-[#F5B74F] underline cursor-pointer"
+                                  >
+                                    پڕکردنەوە لە {activeAccount.label}
+                                  </button>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                                <input
+                                  type="text"
+                                  value={devUpLabel}
+                                  onChange={(e) => setDevUpLabel(e.target.value)}
+                                  placeholder="ناو (ئارەزوومەندانە)"
+                                  className="px-2.5 py-1.5 text-xs bg-[#14171E] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                                />
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  value={devUpServerUrl}
+                                  onChange={(e) => handleDevUpServerUrlChange(e.target.value)}
+                                  placeholder="http://server.com:80 یان get.php"
+                                  className="px-2.5 py-1.5 text-xs font-mono bg-[#14171E] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                                />
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  value={devUpUsername}
+                                  onChange={(e) => setDevUpUsername(e.target.value)}
+                                  placeholder="Username"
+                                  autoComplete="off"
+                                  className="px-2.5 py-1.5 text-xs font-mono bg-[#14171E] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                                />
+                                <input
+                                  type="password"
+                                  dir="ltr"
+                                  value={devUpPassword}
+                                  onChange={(e) => setDevUpPassword(e.target.value)}
+                                  placeholder="Password"
+                                  autoComplete="off"
+                                  className="px-2.5 py-1.5 text-xs font-mono bg-[#14171E] border border-white/[0.12] rounded text-[#F1F3F7] placeholder:text-[#667085] focus:outline-none focus:border-[#E59A24]"
+                                />
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={savingDevUpstream}
+                                  onClick={() => handleSaveDeviceUpstream(c.id)}
+                                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[11px] font-semibold rounded bg-[#22C55E] hover:bg-[#16A34A] text-[#06210E] disabled:opacity-60 cursor-pointer"
+                                >
+                                  {savingDevUpstream && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  <span>پاشەکەوت و زیادکردن بۆ ئەم ئامێرە</span>
+                                </button>
+                                {devUp?.connected && (
+                                  <button
+                                    type="button"
+                                    disabled={savingDevUpstream}
+                                    onClick={() => handleRemoveDeviceUpstream(c.id)}
+                                    className="px-3 py-1.5 text-[11px] rounded bg-[#EF4444]/15 hover:bg-[#EF4444]/25 text-[#FCA5A5] cursor-pointer"
+                                  >
+                                    لابردنی Xtreamـی ئامێر
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingCodeUpstreamId(null)}
+                                  className="px-2.5 py-1.5 text-[11px] text-[#9AA3B2] hover:text-white cursor-pointer"
+                                >
+                                  داخستن
+                                </button>
+                              </div>
+                            </div>
+                          )}
 
                           {isEditingExpiry && (
                             <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/[0.06] text-xs">

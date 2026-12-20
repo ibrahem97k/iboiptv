@@ -38,6 +38,8 @@ export interface ActivatedDevicePayload {
   hasUpstreamSource?: boolean;
   upstreamLabel?: string | null;
   upstreamSessionToken?: string | null;
+  catalogVersion?: string | null;
+  unchanged?: boolean;
 }
 
 interface ConnectModalProps {
@@ -362,7 +364,7 @@ export function ConnectModal({
           <div className="bg-[#14171E] border border-white/[0.1] rounded-lg p-4 space-y-1.5">
             <span className="text-xs text-[#9AA3B2] block">کۆدی ئامێرەکەت (Device ID)</span>
             <div className="flex items-center justify-between gap-3">
-              <span className="font-mono text-lg font-bold tracking-wider text-[#F5B74F]" dir="ltr">
+              <span className="font-mono text-xl sm:text-2xl font-bold tracking-wider text-[#F5B74F]" dir="ltr">
                 {deviceId}
               </span>
               <button
@@ -374,8 +376,8 @@ export function ConnectModal({
                 <span>{copiedDevice ? 'کۆپی کرا' : 'کۆپی'}</span>
               </button>
             </div>
-            <p className="text-[11px] text-[#7C8596] pt-1">
-              ماوەی اشتراک هەڵبژێرە و ئەم کۆدە لە واتسئەپ بنێرە بۆ چالاککردن.
+            <p className="text-[11px] text-[#9AA3B2] pt-1 leading-relaxed">
+              تەنها ئەم کۆدە بنێرە — هەرکە لە لایەن بەڕێوەبەرەوە چالاک کرا، هەموو کەناڵەکان خۆکارانە دێنە سەر تەلەفزیۆنەکەت.
             </p>
             <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 pt-1.5">
               {REQUESTABLE_PLANS.map((plan) => (

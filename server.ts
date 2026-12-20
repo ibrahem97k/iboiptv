@@ -850,6 +850,17 @@ async function startServer() {
     getCandidateServerUrls,
     validatePublicHttpUrl,
     fetchXtreamJson,
+    fetchM3uText: async (rawUrl: string) => {
+      const normalizedM3u = normalizeServerBaseUrl(rawUrl)
+        ? rawUrl.replace(/^https:\/\/([^/]+):80(\/|$)/i, 'http://$1$2')
+        : rawUrl;
+      await validatePublicHttpUrl(normalizedM3u);
+      const { response } = await safeFetch(normalizedM3u, { timeoutMs: 20000 });
+      if (!response.ok) {
+        throw new Error(`نەتوانرا فایلی M3U بهێنرێت (${response.status}).`);
+      }
+      return readTextWithLimit(response, MAX_M3U_BYTES);
+    },
     buildPlayerApiUrl,
     formatFetchError,
     createUpstreamSession: (baseUrl, username, password) => {

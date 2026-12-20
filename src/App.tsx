@@ -152,6 +152,7 @@ export default function App() {
   );
 
   const didAutoBoot = useRef(false);
+  const deviceCatalogVersionRef = useRef<string | null>(null);
 
   const loadXtreamData = useCallback(
     async (account: SavedAccount, token?: string, type: 'live' | 'vod' | 'series' = 'live') => {
@@ -280,6 +281,9 @@ export default function App() {
 
   const applyDevicePayload = useCallback(
     (payload: ActivatedDevicePayload) => {
+      if (payload.catalogVersion) {
+        deviceCatalogVersionRef.current = payload.catalogVersion;
+      }
       saveSavedActivationCode(payload.subscription.code);
       setActiveDeviceSub(payload.subscription);
       setActiveAccountId(null);
@@ -322,22 +326,36 @@ export default function App() {
     [loadDeviceUpstream]
   );
 
-  const refreshDeviceCatalog = useCallback(async () => {
+  const refreshDeviceCatalog = useCallback(async (background = false) => {
     const code = activeDeviceSub?.code || loadSavedActivationCode();
     const deviceId = activeDeviceSub?.deviceId || getOrCreateDeviceId();
     if (!code && !activeDeviceSub) return;
-    setLoadingCatalog(true);
-    setCatalogError(null);
+    if (!background) {
+      setLoadingCatalog(true);
+      setCatalogError(null);
+    }
     try {
       const res = await fetch('/api/my-xtream/device/catalog', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code || undefined, deviceId }),
+        body: JSON.stringify({
+          code: code || undefined,
+          deviceId,
+          knownVersion: background ? deviceCatalogVersionRef.current || undefined : undefined,
+        }),
       });
       const data = (await res.json()) as ActivatedDevicePayload & { error?: string };
       if (!res.ok) {
-        setCatalogError(data.error || 'نەتوانرا لیستی کەناڵەکان نوێ بکرێتەوە.');
+        if (!background) {
+          setCatalogError(data.error || 'نەتوانرا لیستی کەناڵەکان نوێ بکرێتەوە.');
+        }
         return;
+      }
+      if (data.unchanged) {
+        return;
+      }
+      if (data.catalogVersion) {
+        deviceCatalogVersionRef.current = data.catalogVersion;
       }
       setActiveDeviceSub(data.subscription);
       const { liveCats, vodCats, liveChs, vodList } = mapPersonalDeviceItems(data);
@@ -367,30 +385,67 @@ export default function App() {
         setSessionToken(null);
       }
     } catch {
-      setCatalogError('هەڵە لە پەیوەندیکردن بە سێرڤەرەوە.');
+      if (!background) {
+        setCatalogError('هەڵە لە پەیوەندیکردن بە سێرڤەرەوە.');
+      }
     } finally {
-      setLoadingCatalog(false);
+      if (!background) {
+        setLoadingCatalog(false);
+      }
     }
   }, [activeDeviceSub, loadDeviceUpstream]);
 
-  // Kobani 4K-style live pickup: if an activated device has 0 channels yet,
-  // automatically re-check every 8s until the admin links Xtream or adds channels.
+  // Kobani 4K-style live push sync:
+  // - If activated device has 0 channels yet, check every 5s.
+  // - Once channels are loaded, lightly check catalogVersion every 15s so any new Xtream or channel update pushed by the admin appears on the TV automatically without interrupting playback.
   useEffect(() => {
-    if (!activeDeviceSub || activeAccount || liveChannels.length > 0 || section === 'panel') {
+    if (!activeDeviceSub || activeAccount || section === 'panel') {
       return;
     }
+    const intervalMs = liveChannels.length === 0 ? 5000 : 15000;
     const timer = window.setInterval(() => {
       if (!loadingCatalog) {
-        refreshDeviceCatalog();
+        refreshDeviceCatalog(liveChannels.length > 0);
       }
-    }, 8000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
   }, [activeDeviceSub, activeAccount, liveChannels.length, loadingCatalog, section, refreshDeviceCatalog]);
 
-  // Auto-reconnect last active account or activated device on initial load
+  // Auto-reconnect last active account, activated device, or 1-click ?code= magic activation link on initial load
   useEffect(() => {
     if (didAutoBoot.current) return;
     didAutoBoot.current = true;
+
+    const params = new URLSearchParams(window.location.search);
+    const linkCode = (params.get('code') || '').trim().toUpperCase();
+    if (linkCode) {
+      params.delete('code');
+      const nextQuery = params.toString();
+      const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+      setLoadingCatalog(true);
+      fetch('/api/my-xtream/device/activate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: linkCode, deviceId: getOrCreateDeviceId() }),
+      })
+        .then(async (res) => {
+          const payload = (await res.json()) as ActivatedDevicePayload & { error?: string };
+          if (!res.ok) {
+            setCatalogError(payload.error || 'کۆدی چالاککردن هەڵەیە.');
+            setLoadingCatalog(false);
+            return;
+          }
+          applyDevicePayload(payload);
+          if (!payload.hasUpstreamSource) {
+            setLoadingCatalog(false);
+          }
+        })
+        .catch(() => {
+          setLoadingCatalog(false);
+        });
+      return;
+    }
 
     const savedCode = loadSavedActivationCode();
     if (!activeAccount && savedCode) {
@@ -1274,6 +1329,7 @@ export default function App() {
         {section === 'panel' ? (
           <MyXtreamPanel
             activeAccount={activeAccount}
+            activeLiveChannels={liveChannels}
             onPlayPersonalChannel={handlePlayPersonalChannel}
             onPlayAllPersonalChannels={handlePlayAllPersonalChannels}
           />
@@ -1491,7 +1547,7 @@ export default function App() {
                       <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
                         <button
                           type="button"
-                          onClick={refreshDeviceCatalog}
+                          onClick={() => refreshDeviceCatalog(false)}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-[#E59A24] text-[#0B0D11] cursor-pointer"
                         >
                           <RefreshCw className={`w-3.5 h-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
